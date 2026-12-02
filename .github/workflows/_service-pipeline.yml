@@ -2,14 +2,17 @@
 #
 #   1 · Build & unit test     every PR and push       (no AWS access)
 #   2 · Docker image + scan   every PR and push       build, Trivy scan; on main also push to ECR (tag = full Git SHA)
-#   3 · Deploy                main only               helm upgrade of this service only
+#   3 · Deploy                main only               helm upgrade of this service only, using the chart and
+#                                                     values from the eks-orders-deploy repo
 #   4 · Smoke test            main only               through the ALB
 #
 # Rollback: run the caller workflow by hand with rollback_to_sha = an earlier full SHA.
 # Stages 1-2 are skipped and that SHA's existing image is redeployed.
 #
 # AWS access is OIDC: the deploy role from terraform-aws-eks-platform (apps.tf) trusts only
-# this repo's main branch. Set repo variable AWS_ROLE_ARN (and optionally AWS_REGION, CLUSTER_NAME).
+# this repo's main branch. Repo variables: AWS_ROLE_ARN (required); optional AWS_REGION,
+# CLUSTER_NAME, DEPLOY_REPO (default bkrrajmali/eks-orders-deploy), DEPLOY_REF (default main).
+# A private deploy repo also needs secret DEPLOY_REPO_TOKEN (fine-grained PAT, Contents: read).
 
 name: service-pipeline
 
@@ -34,6 +37,9 @@ env:
   AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
   CLUSTER_NAME: ${{ vars.CLUSTER_NAME || 'demoeks' }}
   K8S_NAMESPACE: shop
+  # Where the Helm chart and per-service values live
+  DEPLOY_REPO: ${{ vars.DEPLOY_REPO || 'bkrrajmali/eks-orders-deploy' }}
+  DEPLOY_REF: ${{ vars.DEPLOY_REF || 'main' }}
   HELM_VERSION: v3.17.3
   TRIVY_VERSION: "0.58.1"
   # Push and deploy only from main, never from pull requests
@@ -188,7 +194,13 @@ jobs:
     env:
       IMAGE_TAG: ${{ inputs.rollback_to_sha || github.sha }}
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout deployment config (${{ env.DEPLOY_REPO }}@${{ env.DEPLOY_REF }})
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.DEPLOY_REPO }}
+          ref: ${{ env.DEPLOY_REF }}
+          path: deploy
+          token: ${{ secrets.DEPLOY_REPO_TOKEN || github.token }}
 
       - name: Tag must be a full 40-character Git SHA
         run: |
@@ -218,14 +230,16 @@ jobs:
           REGISTRY: ${{ steps.ecr.outputs.registry }}
         run: |
           aws eks update-kubeconfig --name "$CLUSTER_NAME" --region "$AWS_REGION"
-          # The namespace is created by an admin (k8s/deployer-rbac.yaml); this role may
+          # The namespace is created by an admin (eks-orders-deploy/k8s/deployer-rbac.yaml); this role may
           # only deploy into it, so no --create-namespace here.
-          helm upgrade --install "$SERVICE" helm/microservice \
+          DEPLOY_SHA=$(git -C deploy rev-parse --short HEAD)
+          echo "Chart + values: $DEPLOY_REPO@$DEPLOY_SHA" >> "$GITHUB_STEP_SUMMARY"
+          helm upgrade --install "$SERVICE" deploy/helm/microservice \
             --namespace "$K8S_NAMESPACE" \
-            -f "helm/values/$SERVICE.yaml" \
+            -f "deploy/helm/values/$SERVICE.yaml" \
             --set image.repository="$REGISTRY/$SERVICE" \
             --set image.tag="$IMAGE_TAG" \
-            --description "github run ${{ github.run_number }}, sha $IMAGE_TAG" \
+            --description "github run ${{ github.run_number }}, sha $IMAGE_TAG, deploy $DEPLOY_SHA" \
             --wait --atomic --timeout 8m
           kubectl -n "$K8S_NAMESPACE" get deploy "$SERVICE" -o wide
 

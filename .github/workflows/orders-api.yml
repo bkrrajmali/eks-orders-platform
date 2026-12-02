@@ -1,5 +1,6 @@
 # CI/CD for orders-api. Stages are defined once in _service-pipeline.yml.
-# Runs only when something this service uses changes.
+# Runs only when this service's code or its workflow changes. A change in eks-orders-deploy
+# (chart/values) doesn't trigger it: redeploy with Actions -> orders-api -> Run workflow.
 name: orders-api
 
 on:
@@ -7,16 +8,12 @@ on:
     branches: [main]
     paths:
       - "apps/orders-api/**"
-      - "helm/microservice/**"
-      - "helm/values/orders-api.yaml"
       - ".github/workflows/orders-api.yml"
       - ".github/workflows/_service-pipeline.yml"
   push:
     branches: [main]
     paths:
       - "apps/orders-api/**"
-      - "helm/microservice/**"
-      - "helm/values/orders-api.yaml"
       - ".github/workflows/orders-api.yml"
       - ".github/workflows/_service-pipeline.yml"
   workflow_dispatch:
@@ -40,6 +37,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
+    secrets: inherit   # only needed for DEPLOY_REPO_TOKEN if eks-orders-deploy is private
     with:
       service: orders-api
       language: python

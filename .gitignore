@@ -1,9 +1,3 @@
-# Terraform
-# (infrastructure lives in terraform-aws-eks-platform)
-.terraform/
-*.tfstate
-*.tfstate.*
-
 # Python
 __pycache__/
 *.pyc
