@@ -1,0 +1,38 @@
+server:
+  port: 8080
+  shutdown: graceful
+
+spring:
+  application:
+    name: inventory-api
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus
+  endpoint:
+    health:
+      probes:
+        enabled: true          # /actuator/health/liveness and /readiness
+  metrics:
+    tags:
+      application: ${spring.application.name}
+    distribution:
+      percentiles-histogram:
+        http.server.requests: true   # needed for p95 latency in Prometheus
+
+logging:
+  structured:
+    format:
+      console: ecs             # JSON logs to stdout; Fluent Bit ships them to CloudWatch
+
+inventory:
+  restock-threshold: 20
+  restock-interval-ms: 30000
+
+# Chaos knobs, set from the Helm values / env vars
+fault:
+  error-rate: ${FAULT_ERROR_RATE:0}
+  latency-ms: ${FAULT_LATENCY_MS:0}
+  cpu-burn-ms: ${FAULT_CPU_BURN_MS:0}

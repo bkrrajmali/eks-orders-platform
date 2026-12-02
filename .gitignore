@@ -1,0 +1,22 @@
+# Terraform
+# (infrastructure lives in terraform-aws-eks-platform)
+.terraform/
+*.tfstate
+*.tfstate.*
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+test-results.xml
+.venv/
+
+# Java
+apps/inventory-api/target/
+*.iml
+.idea/
+
+.DS_Store

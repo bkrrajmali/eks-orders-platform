@@ -1,0 +1,46 @@
+# CI/CD for inventory-api. Stages are defined once in _service-pipeline.yml.
+# Runs only when something this service uses changes.
+name: inventory-api
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "apps/inventory-api/**"
+      - "helm/microservice/**"
+      - "helm/values/inventory-api.yaml"
+      - ".github/workflows/inventory-api.yml"
+      - ".github/workflows/_service-pipeline.yml"
+  push:
+    branches: [main]
+    paths:
+      - "apps/inventory-api/**"
+      - "helm/microservice/**"
+      - "helm/values/inventory-api.yaml"
+      - ".github/workflows/inventory-api.yml"
+      - ".github/workflows/_service-pipeline.yml"
+  workflow_dispatch:
+    inputs:
+      rollback_to_sha:
+        description: "Optional: full Git SHA of an earlier inventory-api build to redeploy (skips stages 1-2)"
+        required: false
+        default: ""
+
+# One run per branch at a time; a newer push waits for the running one.
+concurrency:
+  group: inventory-api-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  pipeline:
+    uses: ./.github/workflows/_service-pipeline.yml
+    permissions:
+      contents: read
+      id-token: write
+    with:
+      service: inventory-api
+      language: java
+      rollback_to_sha: ${{ github.event.inputs.rollback_to_sha || '' }}

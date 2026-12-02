@@ -1,0 +1,51 @@
+# Defaults; per-service overrides live in helm/values/<service>.yaml.
+# The CI/CD workflow sets image.repository and image.tag at deploy time.
+
+replicaCount: 2
+
+image:
+  repository: ""
+  tag: latest
+  pullPolicy: IfNotPresent
+
+containerPort: 8080
+
+# Plain env vars as a map: { NAME: value }
+env: {}
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: 500m        # CPU limits make CFS throttling visible in Prometheus/Grafana
+    memory: 256Mi
+
+probes:
+  livenessPath: /healthz
+  readinessPath: /healthz
+  # Gives slow starters (the JVM) time before liveness kicks in.
+  startupFailureThreshold: 30
+
+service:
+  port: 80
+
+ingress:
+  enabled: false
+  className: alb
+  path: /
+  annotations: {}
+
+# Creates a ServiceMonitor so the Prometheus Operator scrapes this service.
+metrics:
+  enabled: true
+  path: /metrics
+  interval: 15s
+
+autoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 5
+  targetCPUUtilizationPercentage: 70
+
+podAnnotations: {}

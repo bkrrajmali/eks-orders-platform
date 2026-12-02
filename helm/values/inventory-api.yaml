@@ -1,0 +1,35 @@
+containerPort: 8080
+
+env:
+  # ADOT Java agent settings (agent is baked into the image)
+  OTEL_SERVICE_NAME: inventory-api
+  OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector.observability.svc.cluster.local:4318
+  OTEL_EXPORTER_OTLP_PROTOCOL: http/protobuf
+  OTEL_TRACES_EXPORTER: otlp
+  OTEL_METRICS_EXPORTER: none          # metrics go through Prometheus instead
+  OTEL_LOGS_EXPORTER: none             # logs go through Fluent Bit instead
+  OTEL_TRACES_SAMPLER: parentbased_always_on
+  OTEL_RESOURCE_ATTRIBUTES: deployment.environment=dev
+  # Chaos knobs: raise these to make alerts fire (see labs/lab7 and lab8)
+  FAULT_ERROR_RATE: "0"
+  FAULT_LATENCY_MS: "0"
+  FAULT_CPU_BURN_MS: "0"                 # busy-loop per request -> CPU throttling
+
+resources:
+  requests:
+    cpu: 250m
+    memory: 384Mi
+  limits:
+    cpu: "1"           # JVM startup is CPU-heavy; lower this to see throttling sooner
+    memory: 768Mi
+
+probes:
+  livenessPath: /actuator/health/liveness
+  readinessPath: /actuator/health/readiness
+  startupFailureThreshold: 36            # JVM + agent can take ~60s on small nodes
+
+metrics:
+  path: /actuator/prometheus
+
+ingress:
+  enabled: false                         # internal only; reached via Service DNS

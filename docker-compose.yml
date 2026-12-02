@@ -1,0 +1,23 @@
+# Run both services locally (no AWS needed):
+#   docker compose up --build
+#   curl -X POST localhost:8000/orders -H 'Content-Type: application/json' -d '{"sku":"SKU-1001","quantity":2}'
+services:
+  inventory-api:
+    build:
+      context: apps/inventory-api
+      target: runtime
+    environment:
+      OTEL_JAVAAGENT_ENABLED: "false"   # no collector locally
+    ports:
+      - "8080:8080"
+
+  orders-api:
+    build:
+      context: apps/orders-api
+      target: runtime
+    environment:
+      INVENTORY_URL: http://inventory-api:8080
+    ports:
+      - "8000:8000"
+    depends_on:
+      - inventory-api

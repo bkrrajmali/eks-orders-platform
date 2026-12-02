@@ -1,0 +1,44 @@
+containerPort: 8000
+
+env:
+  INVENTORY_URL: http://inventory-api            # in-cluster Service DNS name
+  OTEL_SERVICE_NAME: orders-api
+  OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector.observability.svc.cluster.local:4318
+  OTEL_RESOURCE_ATTRIBUTES: deployment.environment=dev
+  LOG_LEVEL: INFO
+  FAULT_MEMORY_LEAK_KB: "0"            # lab 8 OOMKilled drill
+
+probes:
+  livenessPath: /healthz
+  readinessPath: /healthz
+  startupFailureThreshold: 12
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: 500m
+    memory: 256Mi
+
+metrics:
+  path: /metrics
+
+# The only service exposed to the internet, through an ALB that the
+# AWS Load Balancer Controller creates from this Ingress.
+ingress:
+  enabled: true
+  className: alb
+  annotations:
+    alb.ingress.kubernetes.io/load-balancer-name: orders-alb
+    alb.ingress.kubernetes.io/scheme: internet-facing
+    alb.ingress.kubernetes.io/target-type: ip
+    alb.ingress.kubernetes.io/listen-ports: '[{"HTTP": 80}]'
+    alb.ingress.kubernetes.io/healthcheck-path: /healthz
+    alb.ingress.kubernetes.io/healthcheck-interval-seconds: "10"
+    alb.ingress.kubernetes.io/healthy-threshold-count: "2"
+
+autoscaling:
+  enabled: true
+  minReplicas: 2
+  maxReplicas: 5

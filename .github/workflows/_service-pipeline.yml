@@ -1,0 +1,280 @@
+# Reusable CI/CD pipeline for ONE service. Called by orders-api.yml and inventory-api.yml.
+#
+#   1 · Build & unit test     every PR and push       (no AWS access)
+#   2 · Docker image + scan   every PR and push       build, Trivy scan; on main also push to ECR (tag = full Git SHA)
+#   3 · Deploy                main only               helm upgrade of this service only
+#   4 · Smoke test            main only               through the ALB
+#
+# Rollback: run the caller workflow by hand with rollback_to_sha = an earlier full SHA.
+# Stages 1-2 are skipped and that SHA's existing image is redeployed.
+#
+# AWS access is OIDC: the deploy role from terraform-aws-eks-platform (apps.tf) trusts only
+# this repo's main branch. Set repo variable AWS_ROLE_ARN (and optionally AWS_REGION, CLUSTER_NAME).
+
+name: service-pipeline
+
+on:
+  workflow_call:
+    inputs:
+      service:
+        description: "Service folder under apps/ and Helm release name, e.g. orders-api"
+        type: string
+        required: true
+      language:
+        description: "python or java"
+        type: string
+        required: true
+      rollback_to_sha:
+        type: string
+        required: false
+        default: ""
+
+env:
+  SERVICE: ${{ inputs.service }}
+  AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+  CLUSTER_NAME: ${{ vars.CLUSTER_NAME || 'demoeks' }}
+  K8S_NAMESPACE: shop
+  HELM_VERSION: v3.17.3
+  TRIVY_VERSION: "0.58.1"
+  # Push and deploy only from main, never from pull requests
+  PUBLISH: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+jobs:
+  # ---------------------------------------------------- 1 · build & test --
+  test:
+    name: "1 · Build & unit test"
+    if: inputs.rollback_to_sha == ''
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/${{ inputs.service }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # ---- Python (orders-api)
+      - if: inputs.language == 'python'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: apps/${{ inputs.service }}/requirements*.txt
+      - name: Install dependencies
+        if: inputs.language == 'python'
+        run: pip install -r requirements.txt -r requirements-dev.txt
+      - name: Lint (ruff)
+        if: inputs.language == 'python'
+        run: ruff check --output-format=github .
+      - name: Unit tests + coverage (pytest, fails under 80%)
+        if: inputs.language == 'python'
+        run: pytest -q --junitxml=test-results.xml --cov=app --cov-report=term --cov-fail-under=80
+
+      # ---- Java (inventory-api)
+      - if: inputs.language == 'java'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+      - name: Compile + unit tests (mvn verify)
+        if: inputs.language == 'java'
+        run: mvn -B -ntp verify
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports-${{ inputs.service }}
+          path: |
+            apps/${{ inputs.service }}/test-results.xml
+            apps/${{ inputs.service }}/target/surefire-reports/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # ---------------------------------------------- 2 · docker image + scan --
+  image:
+    name: "2 · Docker image + scan"
+    needs: test
+    if: inputs.rollback_to_sha == ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      IMAGE_TAG: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        if: env.PUBLISH == 'true'
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - id: ecr
+        if: env.PUBLISH == 'true'
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Already in ECR? (tags are immutable)
+        id: exists
+        if: env.PUBLISH == 'true'
+        run: |
+          if aws ecr describe-images --repository-name "$SERVICE" --image-ids imageTag="$IMAGE_TAG" >/dev/null 2>&1; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+            echo "$SERVICE:$IMAGE_TAG already in ECR. Reusing it." | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "found=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: docker/setup-buildx-action@v3
+        if: steps.exists.outputs.found != 'true'
+
+      - name: Build image
+        if: steps.exists.outputs.found != 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: apps/${{ inputs.service }}
+          target: runtime
+          load: true
+          push: false
+          tags: ${{ inputs.service }}:${{ github.sha }}
+          build-args: SKIP_TESTS=true
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          cache-from: type=gha,scope=${{ inputs.service }}
+          cache-to: type=gha,mode=max,scope=${{ inputs.service }}
+
+      - name: Vulnerability scan (Trivy; fails on fixable CRITICAL)
+        if: steps.exists.outputs.found != 'true'
+        run: |
+          trivy() {
+            docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+              -v "$HOME/.cache/trivy:/root/.cache/" "aquasec/trivy:$TRIVY_VERSION" "$@"
+          }
+          # Report HIGH + CRITICAL in the run summary (doesn't fail)...
+          { echo "### Trivy: $SERVICE"; echo '```'
+            trivy image --quiet --severity HIGH,CRITICAL --ignore-unfixed --format table "$SERVICE:$IMAGE_TAG"
+            echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          # ...and fail the stage if any CRITICAL has a fix available.
+          trivy image --quiet --severity CRITICAL --ignore-unfixed --exit-code 1 "$SERVICE:$IMAGE_TAG"
+
+      - name: Push to ECR (main only)
+        if: env.PUBLISH == 'true' && steps.exists.outputs.found != 'true'
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+        run: |
+          docker tag "$SERVICE:$IMAGE_TAG" "$REGISTRY/$SERVICE:$IMAGE_TAG"
+          docker push "$REGISTRY/$SERVICE:$IMAGE_TAG"
+          echo "Pushed $REGISTRY/$SERVICE:$IMAGE_TAG" >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------- 3 · deploy --
+  deploy:
+    name: "3 · Deploy"
+    needs: image
+    # After a successful image stage on main, OR straight away for a manual rollback.
+    if: |
+      always() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' &&
+      (needs.image.result == 'success' || (inputs.rollback_to_sha != '' && needs.image.result == 'skipped'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: deploy-${{ inputs.service }}
+      cancel-in-progress: false
+    env:
+      IMAGE_TAG: ${{ inputs.rollback_to_sha || github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tag must be a full 40-character Git SHA
+        run: |
+          [[ "$IMAGE_TAG" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::'$IMAGE_TAG' is not a full 40-character SHA"; exit 1; }
+          echo "Deploying $SERVICE @ $IMAGE_TAG (rollback: ${{ inputs.rollback_to_sha != '' }})" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Image exists in ECR
+        run: |
+          aws ecr describe-images --repository-name "$SERVICE" --image-ids imageTag="$IMAGE_TAG" \
+            --query 'imageDetails[0].imageDigest' --output text \
+            || { echo "::error::No $SERVICE image tagged $IMAGE_TAG in ECR"; exit 1; }
+
+      - uses: azure/setup-helm@v4
+        with:
+          version: ${{ env.HELM_VERSION }}
+
+      - name: Helm upgrade (this service only)
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+        run: |
+          aws eks update-kubeconfig --name "$CLUSTER_NAME" --region "$AWS_REGION"
+          # The namespace is created by an admin (k8s/deployer-rbac.yaml); this role may
+          # only deploy into it, so no --create-namespace here.
+          helm upgrade --install "$SERVICE" helm/microservice \
+            --namespace "$K8S_NAMESPACE" \
+            -f "helm/values/$SERVICE.yaml" \
+            --set image.repository="$REGISTRY/$SERVICE" \
+            --set image.tag="$IMAGE_TAG" \
+            --description "github run ${{ github.run_number }}, sha $IMAGE_TAG" \
+            --wait --atomic --timeout 8m
+          kubectl -n "$K8S_NAMESPACE" get deploy "$SERVICE" -o wide
+
+  # ------------------------------------------------------ 4 · smoke test --
+  smoke:
+    name: "4 · Smoke test"
+    needs: deploy
+    if: always() && needs.deploy.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      IMAGE_TAG: ${{ inputs.rollback_to_sha || github.sha }}
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Running image is the one just deployed
+        run: |
+          aws eks update-kubeconfig --name "$CLUSTER_NAME" --region "$AWS_REGION"
+          RUNNING=$(kubectl -n "$K8S_NAMESPACE" get deploy "$SERVICE" -o jsonpath='{.spec.template.spec.containers[0].image}')
+          case "$RUNNING" in *":$IMAGE_TAG") echo "$SERVICE runs $RUNNING";; *) echo "::error::$SERVICE runs $RUNNING, expected $IMAGE_TAG"; exit 1;; esac
+          kubectl -n "$K8S_NAMESPACE" rollout status deploy/"$SERVICE" --timeout=60s
+
+      - name: End-to-end through the ALB
+        run: |
+          # Orders is the public entry point; an order goes Orders -> Inventory, so it tests both.
+          if ! kubectl -n "$K8S_NAMESPACE" get ingress orders-api >/dev/null 2>&1; then
+            echo "::notice::orders-api isn't deployed yet, so there's no ALB to test through. Skipping the end-to-end check."
+            exit 0
+          fi
+          HOST=""
+          for i in $(seq 1 30); do
+            HOST=$(kubectl -n "$K8S_NAMESPACE" get ingress orders-api -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')
+            [ -n "$HOST" ] && break
+            echo "waiting for ALB hostname..."; sleep 10
+          done
+          [ -n "$HOST" ] || { echo "::error::ALB never got a hostname"; exit 1; }
+          echo "ALB: http://$HOST" | tee -a "$GITHUB_STEP_SUMMARY"
+          # A brand-new ALB can take a few minutes for DNS to resolve.
+          for i in $(seq 1 40); do
+            if curl -fsS "http://$HOST/healthz"; then
+              curl -fsS -X POST "http://$HOST/orders" -H 'Content-Type: application/json' \
+                   -d '{"sku":"SKU-1001","quantity":1}'
+              echo; echo "Smoke test passed" | tee -a "$GITHUB_STEP_SUMMARY"; exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::Smoke test failed"; exit 1
